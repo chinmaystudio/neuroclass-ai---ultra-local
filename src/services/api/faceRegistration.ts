@@ -1,3 +1,5 @@
+import { getApiAuthHeaders } from '../../lib/api-auth';
+
 export async function uploadFaceSamples(
   studentId: string, 
   classroomId: string, 
@@ -14,6 +16,7 @@ export async function uploadFaceSamples(
 
   const response = await fetch(`${import.meta.env.VITE_API_URL}/api/students/face-registration`, {
     method: 'POST',
+    headers: await getApiAuthHeaders(),
     body: formData,
   });
 

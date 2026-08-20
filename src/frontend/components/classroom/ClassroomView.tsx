@@ -30,6 +30,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { auth as firebaseAuth } from '../../../database/firebase';
 import { signOut as firebaseSignOut } from 'firebase/auth';
 import { supabase, isSupabaseConfigured } from '../../../database/supabase';
+import { finalizeAttendanceSession, reviewAttendanceObservation, sendAttendanceFrame, startAttendanceSession } from '../../../services/api/attendance';
 import { logClassroomCreated } from '../../../database/analytics';
 import { Test, Theme, LayoutModuleType } from '../../types';
 import BuilderTab from '../tabs/BuilderTab';
@@ -1479,8 +1480,11 @@ const FaceIdModule: React.FC<{ user: any, classId: string, onShowToast: any }> =
   const [identified, setIdentified] = useState<any[]>([]);
   const [pendingMatch, setPendingMatch] = useState<any | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [detectionBox, setDetectionBox] = useState<{ x: number, y: number, w: number, h: number } | null>(null);
+  const [detectionBoxes, setDetectionBoxes] = useState<Array<{ x: number, y: number, w: number, h: number, label?: string }>>([]);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const scanTimerRef = useRef<number | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const frameInFlightRef = useRef(false);
 
   useEffect(() => {
     const fetchStudents = async () => {
@@ -1495,105 +1499,133 @@ const FaceIdModule: React.FC<{ user: any, classId: string, onShowToast: any }> =
     fetchStudents();
   }, [classId]);
 
-  const logAttendance = async (studentId: string) => {
-    try {
-      const attendanceData: any = {
-        student_id: studentId,
-        classroom_id: classId,
-        status: 'Present',
-        user_id: currentUserId,
-        created_at: new Date().toISOString()
-      };
-
-      const { error } = await (supabase.from('attendance') as any).insert(attendanceData);
-      if (error) throw error;
-    } catch (err) {
-      console.error('Failed to log attendance:', err);
-    }
-  };
-
   const confirmMatch = async () => {
-    if (pendingMatch) {
+    if (!pendingMatch || !sessionIdRef.current || !pendingMatch.observation_id) return;
+    try {
+      await reviewAttendanceObservation(sessionIdRef.current, pendingMatch.observation_id, 'PRESENT', pendingMatch.id);
       setIdentified(prev => [pendingMatch, ...prev]);
-      await logAttendance(pendingMatch.id);
       onShowToast(`Verified match: ${pendingMatch.name}`, 'success');
       setPendingMatch(null);
-      setDetectionBox(null);
+      setDetectionBoxes([]);
+    } catch (error: any) {
+      onShowToast(error.message || 'Unable to record manual review.', 'warn');
     }
   };
 
   const rejectMatch = () => {
     onShowToast('Identification rejected.', 'info');
     setPendingMatch(null);
-    setDetectionBox(null);
+    setDetectionBoxes([]);
+  };
+
+  const captureFrameBlob = async (): Promise<Blob | null> => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const context = canvas.getContext('2d');
+    if (!context) return null;
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+  };
+
+  const stopScan = async () => {
+    if (scanTimerRef.current !== null) {
+      window.clearInterval(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (videoRef.current?.srcObject) {
+      (videoRef.current.srcObject as MediaStream).getTracks().forEach(track => track.stop());
+      videoRef.current.srcObject = null;
+    }
+    const sessionId = sessionIdRef.current;
+    sessionIdRef.current = null;
+    setScanning(false);
+    setPendingMatch(null);
+    setDetectionBoxes([]);
+    if (sessionId) {
+      try {
+        await finalizeAttendanceSession(sessionId);
+      } catch (error) {
+        console.error('Failed to finalize attendance session:', error);
+      }
+    }
+  };
+
+  const scanFrame = async () => {
+    if (frameInFlightRef.current || !sessionIdRef.current) return;
+    frameInFlightRef.current = true;
+    try {
+      const blob = await captureFrameBlob();
+      if (!blob) return;
+      const response = await sendAttendanceFrame(classId, sessionIdRef.current, blob) as any;
+      const video = videoRef.current;
+      const frameWidth = video?.videoWidth || 1;
+      const frameHeight = video?.videoHeight || 1;
+      const results = Array.isArray(response?.results) ? response.results : [];
+      setDetectionBoxes(results.map((result: any) => {
+        const [x1, y1, x2, y2] = result.bbox || [0, 0, 0, 0];
+        return {
+          x: (x1 / frameWidth) * 100,
+          y: (y1 / frameHeight) * 100,
+          w: ((x2 - x1) / frameWidth) * 100,
+          h: ((y2 - y1) / frameHeight) * 100,
+          label: result.name || result.status || 'Unknown',
+        };
+      }));
+
+      results.forEach((result: any) => {
+        if (!result.student_id) return;
+        const student = students.find(item => item.id === result.student_id);
+        if (!student) return;
+        const confidence = Math.round(Math.max(0, Math.min(1, Number(result.similarity || 0))) * 100);
+        const matchData = {
+          ...student,
+          name: result.name || student.name,
+          confidence,
+          time: new Date().toLocaleTimeString(),
+          uniqueId: uuidv4(),
+          observation_id: result.observation_id,
+        };
+        if (result.status === 'PRESENT') {
+          setIdentified(current => current.some(item => item.id === student.id) ? current : [matchData, ...current]);
+          onShowToast(`Student recognized: ${student.name} (${confidence}%)`, 'success');
+        } else if (result.status === 'REVIEW' && !pendingMatch) {
+          setPendingMatch(matchData);
+          onShowToast('Potential match detected. Confirmation required.', 'warn');
+        }
+      });
+    } catch (error: any) {
+      console.error('Attendance frame failed:', error);
+      if (error?.message?.includes('signed in')) {
+        setCameraError(error.message);
+      }
+    } finally {
+      frameInFlightRef.current = false;
+    }
   };
 
   const toggleScan = async () => {
     if (isScanning) {
-      if (videoRef.current?.srcObject) {
-        const tracks = (videoRef.current.srcObject as MediaStream).getTracks();
-        tracks.forEach(t => t.stop());
-      }
-      setScanning(false);
-      setIdentified([]);
-      setPendingMatch(null);
-      setDetectionBox(null);
-      setCameraError(null);
+      await stopScan();
       return;
     }
 
     try {
+      const sessionId = uuidv4();
+      await startAttendanceSession(classId, sessionId);
       const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        setScanning(true);
-        setCameraError(null);
-        onShowToast('Starting AI facial analysis...', 'info');
-        
-        const scanInterval = setInterval(async () => {
-          if (!videoRef.current?.srcObject) {
-            clearInterval(scanInterval);
-            return;
-          }
-
-          setIdentified(currentIdentified => {
-            if (students.length > 0 && !pendingMatch) {
-              const randomStudent = students[Math.floor(Math.random() * students.length)];
-              const confidence = Math.floor(Math.random() * 40) + 60; // 60-100 range
-              
-              if (!currentIdentified.find(s => s.id === randomStudent.id)) {
-                  // Simulate bounding box
-                  setDetectionBox({
-                      x: Math.random() * 40 + 20,
-                      y: Math.random() * 30 + 20,
-                      w: 30,
-                      h: 40
-                  });
-
-                  const matchData = { 
-                      ...randomStudent, 
-                      time: new Date().toLocaleTimeString(),
-                      confidence,
-                      uniqueId: uuidv4()
-                  };
-
-                  if (confidence >= 80) {
-                      onShowToast(`Student recognized: ${randomStudent.name} (${confidence}%)`, 'success');
-                      logAttendance(randomStudent.id);
-                      setTimeout(() => setDetectionBox(null), 2000);
-                      return [matchData, ...currentIdentified];
-                  } else {
-                      setPendingMatch(matchData);
-                      onShowToast('Potential match detected. Confirmation required.', 'warn');
-                      return currentIdentified;
-                  }
-              }
-            }
-            return currentIdentified;
-          });
-        }, 5000);
-      }
+      if (!videoRef.current) throw new Error('Camera preview is unavailable');
+      videoRef.current.srcObject = stream;
+      sessionIdRef.current = sessionId;
+      setScanning(true);
+      setCameraError(null);
+      onShowToast('Starting AI facial analysis...', 'info');
+      scanTimerRef.current = window.setInterval(() => { void scanFrame(); }, 1500);
+      void scanFrame();
     } catch (e: any) {
+      if (sessionIdRef.current) await stopScan();
       setCameraError(e.message || 'Camera access denied.');
       onShowToast(e.message || 'Camera access denied.', 'warn');
     }
@@ -1633,23 +1665,24 @@ const FaceIdModule: React.FC<{ user: any, classId: string, onShowToast: any }> =
                        <div className="absolute bottom-0 right-0 w-8 h-8 border-b-2 border-r-2 border-white/50" />
                     </div>
                  </div>
-                 {detectionBox && (
-                   <motion.div 
+                 {detectionBoxes.map((box, index) => (
+                   <motion.div
+                     key={`${box.x}-${box.y}-${index}`}
                      initial={{ opacity: 0 }}
                      animate={{ opacity: 1 }}
-                     style={{ 
-                        top: `${detectionBox.y}%`, 
-                        left: `${detectionBox.x}%`, 
-                        width: `${detectionBox.w}%`, 
-                        height: `${detectionBox.h}%` 
+                     style={{
+                        top: `${box.y}%`,
+                        left: `${box.x}%`,
+                        width: `${box.w}%`,
+                        height: `${box.h}%`
                      }}
                      className="absolute border-2 border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.5)] z-10"
                    >
                      <div className="absolute -top-6 left-0 bg-blue-600 text-white text-[8px] font-bold px-2 py-0.5 uppercase">
-                        Analyzing Face...
+                        {box.label || 'Analyzing Face...'}
                      </div>
                    </motion.div>
-                 )}
+                 ))}
 
                  {pendingMatch && (
                     <div className="absolute inset-0 bg-black/60 backdrop-blur-sm z-20 flex items-center justify-center p-8">
@@ -1670,7 +1703,7 @@ const FaceIdModule: React.FC<{ user: any, classId: string, onShowToast: any }> =
                     </div>
                  )}
 
-                 {identified.length > 0 && !pendingMatch && !detectionBox && (
+                 {identified.length > 0 && !pendingMatch && detectionBoxes.length === 0 && (
                    <motion.div 
                      initial={{ opacity: 0, scale: 0.8 }}
                      animate={{ opacity: 1, scale: 1 }}

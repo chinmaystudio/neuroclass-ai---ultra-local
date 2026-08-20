@@ -11,7 +11,7 @@ import { supabase } from '../../../database/supabase';
 import { auth as firebaseAuth } from '../../../database/firebase';
 import { signOut as firebaseSignOut } from 'firebase/auth';
 import { CameraService } from '../../../services/ml/CameraService';
-import { LocalMLService } from '../../../services/ml/LocalMLService';
+import { uploadFaceSamples } from '../../../services/api/faceRegistration';
 import ExamPortal from '../exams/ExamPortal';
 import { AssignmentEvaluator } from '../evaluation/AssignmentEvaluator';
 import { AIChatAdvisor } from '../evaluation/AIChatAdvisor';
@@ -187,24 +187,46 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ user, onClose }) =
       }
 
       console.log('[DEBUG] Classroom found:', classroom.name, 'ID:', classroom.id);
-      const { error: enrollErr } = await (supabase
+      const { data: authData } = await supabase.auth.getUser();
+      const ownerId = authData.user?.id || currentUserId;
+      const { data: student, error: enrollErr } = await (supabase
         .from('students') as any)
         .insert({
           classroom_id: classroom.id,
+          user_id: ownerId,
           name: studentDetails.name,
           roll_number: studentDetails.rollNumber,
           phone: studentDetails.phoneNumber,
           email: studentDetails.email,
+          // Preserve the legacy JSON samples during the migration window.
           face_samples: studentDetails.faceSamples,
+          face_registration_status: 'PENDING',
           joined_at: new Date().toISOString()
-        });
+        })
+        .select('id, classroom_id')
+        .single();
       
-      if (enrollErr) {
-        if (enrollErr.message?.includes('unique')) {
+      if (enrollErr || !student) {
+        if (enrollErr?.message?.includes('unique')) {
            throw new Error('You are already enrolled in this classroom.');
         }
-        throw enrollErr;
+        throw enrollErr || new Error('Student enrollment failed.');
       }
+
+      const sampleBlobs = await Promise.all(studentDetails.faceSamples.map(async (sample) => {
+        const response = await fetch(sample);
+        return response.blob();
+      }));
+      const registration = await uploadFaceSamples(student.id, classroom.id, sampleBlobs);
+      if (!registration?.success) {
+        await (supabase.from('students') as any)
+          .update({ face_registration_status: 'REJECTED' })
+          .eq('id', student.id);
+        throw new Error('Face enrollment was rejected. Please capture clearer samples and try again.');
+      }
+      await (supabase.from('students') as any)
+        .update({ face_registration_status: 'REGISTERED' })
+        .eq('id', student.id);
 
       // 3. Update classroom student count
       await (supabase
